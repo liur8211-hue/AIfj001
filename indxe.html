@@ -1,0 +1,939 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Upload, Image as ImageIcon, Loader2, Video, AlertCircle, FileText, MonitorPlay, Layers, ScanSearch, Lock, CheckCircle2, Clapperboard, Wand2, Copy, Sparkles, Music, Tag, ArrowRight } from 'lucide-react';
+
+// ==========================================
+// 👇 请将您的 API Key 粘贴在下方引号中 👇
+const PRESET_API_KEY = ""; 
+// 例如: const PRESET_API_KEY = "AIzaSyDxxxx...";
+// ==========================================
+
+const API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent";
+
+export default function App() {
+  const [apiKey, setApiKey] = useState(PRESET_API_KEY);
+  const [videoFile, setVideoFile] = useState(null);
+  const [videoUrl, setVideoUrl] = useState(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [statusMessage, setStatusMessage] = useState('');
+  const [frames, setFrames] = useState([]);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [error, setError] = useState('');
+  
+  const [aiSummary, setAiSummary] = useState(null);
+  const [generatingSummary, setGeneratingSummary] = useState(false);
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const smallCanvasRef = useRef(null);
+
+  useEffect(() => {
+    if (PRESET_API_KEY) {
+      setApiKey(PRESET_API_KEY);
+    }
+  }, []);
+
+  const handleFileUpload = (event) => {
+    const file = event.target.files[0];
+    if (file) {
+      setVideoFile(file);
+      const url = URL.createObjectURL(file);
+      setVideoUrl(url);
+      setFrames([]);
+      setAiSummary(null); 
+      setError('');
+      setProgress(0);
+    }
+  };
+
+  const handleLoadedMetadata = () => {
+    if (videoRef.current) {
+      setVideoDuration(videoRef.current.duration);
+    }
+  };
+
+  const startAnalysis = async () => {
+    if (!apiKey) return setError('未检测到 API Key，请检查代码配置或手动输入。');
+    if (!videoRef.current || !videoFile) return setError('请先上传视频');
+
+    setIsProcessing(true);
+    setError('');
+    setFrames([]);
+    setAiSummary(null);
+    setProgress(0);
+
+    try {
+      setStatusMessage('正在进行视觉扫描，识别镜头切换点...');
+      const keyTimestamps = await detectScenes(videoDuration);
+      
+      if (keyTimestamps.length === 0) throw new Error("未能识别到有效镜头，请检查视频。");
+      
+      setStatusMessage(`识别到 ${keyTimestamps.length} 个关键镜头，开始深入分析...`);
+
+      const newFrames = [];
+      for (let i = 0; i < keyTimestamps.length; i++) {
+        const time = keyTimestamps[i];
+        
+        const sequence = await captureSequence(time);
+        
+        setStatusMessage(`AI 正在对比分析第 ${i + 1} / ${keyTimestamps.length} 个镜头的首尾帧...`);
+        // 修改：传入整个 sequence 对象，包含首尾帧
+        const analysisData = await analyzeSequenceWithGemini(sequence, time);
+        
+        const frameResult = {
+          id: i,
+          time: formatTime(time),
+          timestamp: time,
+          images: sequence,
+          analysis: analysisData
+        };
+
+        newFrames.push(frameResult);
+        setFrames([...newFrames]);
+        setProgress(((i + 1) / keyTimestamps.length) * 100);
+      }
+
+      setStatusMessage('全片分析完成！');
+    } catch (err) {
+      console.error(err);
+      setError(err.message || '分析过程中发生错误。');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // 生成全片企划综述
+  const generateFullVideoSummary = async () => {
+    if (frames.length === 0) return;
+    setGeneratingSummary(true);
+
+    const storyContext = frames.map(f => `[${f.time}] ${f.analysis.description}`).join('\n');
+
+    const prompt = `你是一位资深的电影制片人和创意总监。请阅读以下视频的分镜脚本序列，并生成一份视频企划综述。
+    
+    分镜脚本内容：
+    ${storyContext}
+    
+    请分析剧情脉络和视觉风格，返回一个纯 JSON 对象，包含以下字段：
+    1. "title_suggestions": (Array of Strings) 3个富有创意的中文视频标题。
+    2. "genre": (String) 视频类型定义（如：赛博朋克动作片、温馨治愈Vlog）。
+    3. "logline": (String) 一句话故事梗概（50字以内，吸引人）。
+    4. "synopsis": (String) 剧情/内容摘要（150字以内）。
+    5. "bgm_mood": (String) 推荐的背景音乐风格和乐器。
+    
+    请直接返回 JSON 字符串。`;
+
+    const payload = {
+      contents: [{
+        parts: [{ text: prompt }]
+      }]
+    };
+
+    try {
+      const response = await fetch(`${API_URL}?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (text) {
+        const firstBrace = text.indexOf('{');
+        const lastBrace = text.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace !== -1) {
+            const jsonStr = text.substring(firstBrace, lastBrace + 1);
+            setAiSummary(JSON.parse(jsonStr));
+        }
+      }
+    } catch (e) {
+      console.error("Summary Generation Failed", e);
+      setError("企划综述生成失败，请重试");
+    } finally {
+      setGeneratingSummary(false);
+    }
+  };
+
+  const detectScenes = async (duration) => {
+    const timestamps = [];
+    const video = videoRef.current;
+    const canvas = smallCanvasRef.current;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    
+    canvas.width = 64; 
+    canvas.height = 36;
+
+    let lastPixelData = null;
+    const sampleRate = 0.5;
+    const diffThreshold = 25;
+    const minShotDuration = 2.0;
+
+    let lastSavedTime = -100;
+
+    for (let t = 0; t < duration; t += sampleRate) {
+      await seekVideo(video, t);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const currentPixelData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+
+      if (lastPixelData) {
+        const diff = calculatePixelDiff(lastPixelData, currentPixelData);
+        if (diff > diffThreshold && (t - lastSavedTime) > minShotDuration) {
+          timestamps.push(t);
+          lastSavedTime = t;
+        }
+      } else {
+        timestamps.push(t);
+        lastSavedTime = t;
+      }
+
+      lastPixelData = currentPixelData;
+      if (timestamps.length >= 20) break; 
+    }
+
+    return timestamps;
+  };
+
+  const calculatePixelDiff = (data1, data2) => {
+    let diffSum = 0;
+    for (let i = 0; i < data1.length; i += 4) {
+      const rDiff = Math.abs(data1[i] - data2[i]);
+      const gDiff = Math.abs(data1[i + 1] - data2[i + 1]);
+      const bDiff = Math.abs(data1[i + 2] - data2[i + 2]);
+      diffSum += (rDiff + gDiff + bDiff) / 3;
+    }
+    return diffSum / (data1.length / 4);
+  };
+
+  const seekVideo = (video, time) => {
+    return new Promise((resolve) => {
+      const onSeeked = () => {
+        video.removeEventListener('seeked', onSeeked);
+        resolve();
+      };
+      video.addEventListener('seeked', onSeeked);
+      video.currentTime = time;
+    });
+  };
+
+  const captureSequence = async (centerTime) => {
+    const offset = 0.5; 
+    const times = [
+      Math.max(0, centerTime - offset),
+      centerTime,
+      Math.min(videoDuration, centerTime + offset)
+    ];
+
+    const images = [];
+    for (const t of times) {
+      const result = await captureFrame(t);
+      images.push(result);
+    }
+
+    return { before: images[0], main: images[1], after: images[2] };
+  };
+
+  const captureFrame = async (time) => {
+    await seekVideo(videoRef.current, time);
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const scale = 0.5; 
+    canvas.width = videoRef.current.videoWidth * scale;
+    canvas.height = videoRef.current.videoHeight * scale;
+    ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    return { dataUrl, base64: dataUrl.split(',')[1] };
+  };
+
+  // 修改核心：同时发送首帧和尾帧给 AI
+  const analyzeSequenceWithGemini = async (sequence, time) => {
+    const prompt = `你是一位专业的AI视频与绘画提示词工程师。请分析提供的两张图片：
+    1. 第一张图片是镜头的“首帧”（Start Frame）。
+    2. 第二张图片是镜头的“尾帧”（End Frame）。
+    
+    请根据这两张图片的视觉内容和变化，返回一个标准的 JSON 对象，严格包含以下字段：
+    
+    基础分析：
+    1. "shot_type": (String, 中文) 景别
+    2. "angle": (String, 中文) 拍摄角度
+    3. "movement": (String, 中文) 运镜方式（通过对比首尾帧推测，如：推、拉、摇、移、固定）
+    4. "action": (String, 中文) 画面主要动作（15字以内）
+    5. "lighting": (String, 中文) 光影与色调
+    6. "description": (String, 中文) 详细画面描述（50字以内）
+
+    AI 生成提示词（中文，关键！）：
+    7. "first_frame_prompt": (String, 中文) 针对【首帧】的AI绘画提示词。格式：[主体描述], [环境], [动作状态], [景别光影], --ar 16:9.
+    8. "last_frame_prompt": (String, 中文) 针对【尾帧】的AI绘画提示词。格式：[主体描述], [环境], [动作状态], [景别光影], --ar 16:9.
+    9. "video_prompt": (String, 中文) 针对【全段视频】的生成提示词。重点描述从首帧到尾帧的变化。格式：[主体动作], [运镜方式], [氛围], 4k高质量.
+
+    请直接返回 JSON 字符串，不要包含 Markdown 格式标记。`;
+
+    const payload = {
+      contents: [{
+        parts: [
+          { text: prompt },
+          { text: "图片1: 首帧 (Start Frame)" },
+          { inlineData: { mimeType: "image/jpeg", data: sequence.before.base64 } }, // 首帧
+          { text: "图片2: 尾帧 (End Frame)" },
+          { inlineData: { mimeType: "image/jpeg", data: sequence.after.base64 } }   // 尾帧
+        ]
+      }]
+    };
+
+    try {
+      const response = await fetch(`${API_URL}?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      
+      if (data.error) {
+        throw new Error(data.error.message);
+      }
+
+      let text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (text) {
+        const firstBrace = text.indexOf('{');
+        const lastBrace = text.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace !== -1) {
+            const jsonStr = text.substring(firstBrace, lastBrace + 1);
+            try {
+                return JSON.parse(jsonStr);
+            } catch (e) {
+                console.warn("JSON Parse Error", e);
+            }
+        }
+      }
+      return { 
+          description: "生成失败", 
+          shot_type: "-", angle: "-", movement: "-", 
+          video_prompt: "生成失败", 
+          first_frame_prompt: "生成失败",
+          last_frame_prompt: "生成失败"
+      };
+    } catch (error) {
+      console.warn("AI Analysis Failed", error);
+      return { 
+          description: `分析失败: ${error.message}`, 
+          shot_type: "Error", angle: "Error", movement: "Error",
+          video_prompt: "Error", 
+          first_frame_prompt: "Error",
+          last_frame_prompt: "Error"
+      };
+    }
+  };
+
+  const copyToClipboard = (text) => {
+    if (text) navigator.clipboard.writeText(text);
+  };
+
+  const exportToHTML = () => {
+    if (frames.length === 0) return;
+    const htmlContent = generateReportHTML();
+    const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `智能分镜表_AI提示词版_${new Date().toISOString().slice(0,10)}.html`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const generateReportHTML = () => {
+    let summaryHTML = '';
+    if (aiSummary) {
+        summaryHTML = `
+        <div class="summary-card">
+            <h2>✨ 全片智能企划综述</h2>
+            <div class="summary-grid">
+                <div class="summary-item full-width">
+                    <div class="summary-label">推荐标题</div>
+                    <div class="summary-tags">
+                        ${aiSummary.title_suggestions.map(t => `<span class="title-tag">${t}</span>`).join('')}
+                    </div>
+                </div>
+                <div class="summary-item">
+                    <div class="summary-label">影片类型</div>
+                    <div>${aiSummary.genre}</div>
+                </div>
+                <div class="summary-item">
+                    <div class="summary-label">音乐风格 (BGM)</div>
+                    <div>${aiSummary.bgm_mood}</div>
+                </div>
+                <div class="summary-item full-width">
+                    <div class="summary-label">故事梗概 (Logline)</div>
+                    <div style="font-style: italic; color: #475569;">“${aiSummary.logline}”</div>
+                </div>
+                <div class="summary-item full-width">
+                    <div class="summary-label">内容摘要</div>
+                    <div style="line-height: 1.6;">${aiSummary.synopsis}</div>
+                </div>
+            </div>
+        </div>
+        `;
+    }
+
+    return `
+      <!DOCTYPE html>
+      <html lang="zh-CN">
+      <head>
+        <meta charset="UTF-8">
+        <title>视频智能分镜表 (含AI提示词)</title>
+        <style>
+          body { background: #f4f6f8; margin: 0; padding: 20px; font-family: 'Helvetica Neue', Arial, sans-serif; color: #333; }
+          .report-wrapper { max-width: 900px; margin: 0 auto; background: white; padding: 40px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); border-radius: 8px; }
+          
+          /* 总结卡片样式 */
+          .summary-card { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 20px; margin-bottom: 30px; }
+          .summary-card h2 { margin-top: 0; color: #166534; font-size: 18px; border-bottom: none; text-align: left; }
+          .summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
+          .summary-item { background: white; padding: 10px; border-radius: 6px; border: 1px solid #dcfce7; }
+          .full-width { grid-column: span 2; }
+          .summary-label { font-size: 11px; font-weight: bold; color: #166534; text-transform: uppercase; margin-bottom: 5px; opacity: 0.8; }
+          .summary-tags { display: flex; gap: 8px; flex-wrap: wrap; }
+          .title-tag { background: #166534; color: white; padding: 2px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }
+
+          ${getReportStyles()}
+        </style>
+      </head>
+      <body>
+        <div class="report-wrapper">
+          ${summaryHTML}
+          ${generateReportBodyContent()}
+        </div>
+      </body>
+      </html>
+    `;
+  };
+
+  const getReportStyles = () => `
+    * { box-sizing: border-box; }
+    h1 { text-align: center; color: #1e293b; border-bottom: 3px solid #4f46e5; padding-bottom: 20px; margin-bottom: 30px; font-size: 24px; letter-spacing: 1px; }
+    
+    .shot-card { 
+      border: 1px solid #e2e8f0; 
+      margin-bottom: 30px; 
+      border-radius: 8px; 
+      overflow: hidden; 
+      background: white; 
+      page-break-inside: avoid; 
+      box-shadow: 0 2px 4px rgba(0,0,0,0.02);
+    }
+    
+    .shot-header {
+      background: #f8fafc;
+      padding: 10px 20px;
+      border-bottom: 1px solid #e2e8f0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .shot-id { font-weight: 800; font-size: 16px; color: #4f46e5; }
+    .shot-time { font-family: monospace; font-size: 14px; color: #64748b; background: #e2e8f0; padding: 2px 8px; border-radius: 4px; }
+    
+    .shot-visuals {
+      display: flex;
+      gap: 10px;
+      padding: 15px 20px;
+      background: #fff;
+      border-bottom: 1px solid #f1f5f9;
+    }
+    .visual-frame {
+      flex: 1;
+      position: relative;
+      border-radius: 4px;
+      overflow: hidden;
+      border: 1px solid #e2e8f0;
+    }
+    .visual-frame img {
+      width: 100%;
+      height: auto;
+      display: block;
+      aspect-ratio: 16/9;
+      object-fit: cover;
+    }
+    .visual-frame.main {
+      border: 2px solid #4f46e5;
+      transform: scale(1.02);
+      z-index: 1;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+    }
+    .visual-tag {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      background: rgba(0,0,0,0.6);
+      color: white;
+      font-size: 10px;
+      text-align: center;
+      padding: 3px 0;
+      backdrop-filter: blur(2px);
+    }
+    .visual-tag.main-tag { background: #4f46e5; font-weight: bold; }
+
+    .shot-details { padding: 15px 20px; }
+    
+    .meta-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px dashed #e2e8f0;
+    }
+    .tag {
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+    .tag-blue { background: #e0e7ff; color: #4338ca; border-color: #c7d2fe; }
+    .tag-green { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+    .tag-orange { background: #ffedd5; color: #c2410c; border-color: #fed7aa; }
+    .tag-purple { background: #f3e8ff; color: #6b21a8; border-color: #e9d5ff; }
+
+    .desc-row {
+      display: flex;
+      gap: 20px;
+      font-size: 13px;
+      color: #334155;
+      line-height: 1.6;
+      margin-bottom: 15px;
+    }
+    .desc-label {
+      font-weight: bold;
+      color: #94a3b8;
+      font-size: 11px;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+      display: block;
+    }
+    
+    .prompt-section {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 10px;
+      margin-top: 10px;
+    }
+    .prompt-title {
+      font-size: 11px;
+      font-weight: bold;
+      margin-bottom: 5px;
+      text-transform: uppercase;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .prompt-text {
+      font-family: monospace;
+      font-size: 11px;
+      color: #475569;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    
+    .footer { text-align: center; margin-top: 40px; color: #94a3b8; font-size: 11px; border-top: 1px solid #e2e8f0; padding-top: 15px; }
+  `;
+
+  const generateReportBodyContent = () => {
+    return `
+      <h1>智能分镜分析报告</h1>
+      ${frames.map(frame => `
+        <div class="shot-card">
+          <div class="shot-header">
+            <span class="shot-id">Shot #${frame.id + 1}</span>
+            <span class="shot-time">${frame.time}</span>
+          </div>
+
+          <div class="shot-visuals">
+            <div class="visual-frame">
+              <img src="${frame.images.before.dataUrl}" />
+              <div class="visual-tag">首帧 (Start)</div>
+            </div>
+            <div class="visual-frame main">
+              <img src="${frame.images.main.dataUrl}" />
+              <div class="visual-tag main-tag">主画面</div>
+            </div>
+            <div class="visual-frame">
+              <img src="${frame.images.after.dataUrl}" />
+              <div class="visual-tag">尾帧 (End)</div>
+            </div>
+          </div>
+
+          <div class="shot-details">
+            <div class="meta-tags">
+              <span class="tag tag-blue">景别: ${frame.analysis.shot_type}</span>
+              <span class="tag tag-green">角度: ${frame.analysis.angle || '-'}</span>
+              <span class="tag tag-purple">运镜: ${frame.analysis.movement || '-'}</span>
+              <span class="tag tag-orange">光影: ${frame.analysis.lighting || '-'}</span>
+            </div>
+            
+            <div class="desc-row">
+              <div style="flex: 0 0 30%;">
+                <span class="desc-label">主要动作</span>
+                <div>${frame.analysis.action}</div>
+              </div>
+              <div style="flex: 1;">
+                <span class="desc-label">画面描述</span>
+                <div>${frame.analysis.description}</div>
+              </div>
+            </div>
+
+            <!-- AI 提示词部分 -->
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+              <div class="prompt-section" style="border-left: 3px solid #0ea5e9;">
+                <div class="prompt-title" style="color: #0284c7;">🖼️ 首帧绘图提示词 (Start Frame Prompt)</div>
+                <div class="prompt-text">${frame.analysis.first_frame_prompt || 'N/A'}</div>
+              </div>
+              <div class="prompt-section" style="border-left: 3px solid #0ea5e9;">
+                <div class="prompt-title" style="color: #0284c7;">🖼️ 尾帧绘图提示词 (End Frame Prompt)</div>
+                <div class="prompt-text">${frame.analysis.last_frame_prompt || 'N/A'}</div>
+              </div>
+            </div>
+
+            <div class="prompt-section" style="border-left: 3px solid #8b5cf6;">
+              <div class="prompt-title" style="color: #7c3aed;">🎥 AI 视频生成提示词 (Video Prompt)</div>
+              <div class="prompt-text">${frame.analysis.video_prompt || 'N/A'}</div>
+            </div>
+
+          </div>
+        </div>
+      `).join('')}
+      <div class="footer">Generated by AI Video Storyboard • ${new Date().toLocaleString()}</div>
+    `;
+  };
+
+  const formatTime = (seconds) => {
+    const min = Math.floor(seconds / 60);
+    const sec = Math.floor(seconds % 60);
+    return `${min}:${sec < 10 ? '0' : ''}${sec}`;
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans">
+      <canvas ref={canvasRef} className="hidden"></canvas>
+      <canvas ref={smallCanvasRef} className="hidden"></canvas>
+
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-20 shadow-sm">
+        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="bg-indigo-600 p-2 rounded-lg text-white">
+              <MonitorPlay size={20} />
+            </div>
+            <h1 className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-indigo-600 to-purple-600">
+              AI 分镜大师 Pro
+            </h1>
+          </div>
+          <div className="flex gap-4">
+            {PRESET_API_KEY ? (
+              <div className="flex items-center gap-2 bg-emerald-50 text-emerald-700 px-4 py-2 rounded-full border border-emerald-100 shadow-sm text-sm font-medium">
+                <CheckCircle2 size={16} />
+                <span>已授权 (Pro)</span>
+              </div>
+            ) : (
+              <div className="relative">
+                <Lock className="absolute left-3 top-2.5 text-slate-400 w-4 h-4" />
+                <input
+                  type="password"
+                  placeholder="请输入 Google Gemini API Key"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  className="pl-9 pr-4 py-2 text-sm border border-slate-300 rounded-full w-64 focus:ring-2 focus:ring-indigo-500 bg-slate-50 transition-all focus:bg-white"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-6 py-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          
+          <div className="lg:col-span-4 space-y-6">
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+              <h2 className="text-lg font-semibold mb-4 flex items-center gap-2">
+                <Video className="w-5 h-5 text-indigo-500" />
+                视频源
+              </h2>
+              
+              {!videoUrl ? (
+                <label className="border-2 border-dashed border-slate-300 rounded-xl h-48 flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50 transition-all">
+                  <Upload className="w-8 h-8 text-indigo-400 mb-2" />
+                  <span className="text-sm font-medium text-slate-600">上传视频文件</span>
+                  <input type="file" accept="video/*" onChange={handleFileUpload} className="hidden" />
+                </label>
+              ) : (
+                <div className="relative rounded-xl overflow-hidden bg-black aspect-video group">
+                  <video 
+                    ref={videoRef}
+                    src={videoUrl}
+                    className="w-full h-full object-contain"
+                    onLoadedMetadata={handleLoadedMetadata}
+                    controls
+                    crossOrigin="anonymous"
+                  />
+                  <button 
+                    onClick={() => {setVideoUrl(null); setFrames([]); setAiSummary(null);}}
+                    className="absolute top-2 right-2 bg-black/60 hover:bg-red-500 text-white p-1.5 rounded-full opacity-0 group-hover:opacity-100 transition-all"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              <div className="mt-6">
+                 {error && (
+                  <div className="mb-4 p-3 bg-red-50 text-red-600 text-xs rounded-lg flex gap-2">
+                    <AlertCircle size={16} className="shrink-0" />
+                    {error}
+                  </div>
+                )}
+                <button
+                  onClick={startAnalysis}
+                  disabled={isProcessing || !videoUrl}
+                  className={`w-full py-3 px-4 rounded-xl flex items-center justify-center gap-2 font-medium transition-all ${
+                    isProcessing || !videoUrl
+                      ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                      : 'bg-indigo-600 text-white hover:bg-indigo-700 shadow-md shadow-indigo-200'
+                  }`}
+                >
+                  {isProcessing ? <Loader2 className="animate-spin" size={20} /> : <ScanSearch size={20} />}
+                  {isProcessing ? '智能扫描与分析中...' : '开始专业分镜分析'}
+                </button>
+                <p className="text-xs text-slate-400 mt-2 text-center">
+                  * 自动识别镜头 + 生成首尾帧 + AI 双图分析提示词
+                </p>
+              </div>
+            </div>
+
+            {isProcessing && (
+              <div className="bg-white rounded-2xl border border-slate-200 p-6">
+                <div className="flex justify-between text-sm mb-2 font-medium">
+                  <span>进度</span>
+                  <span>{Math.round(progress)}%</span>
+                </div>
+                <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                  <div className="h-full bg-indigo-500 transition-all duration-300" style={{ width: `${progress}%` }} />
+                </div>
+                <p className="text-xs text-slate-500 mt-3 text-center animate-pulse">{statusMessage}</p>
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-8">
+            <div className="flex items-center justify-between mb-6">
+              <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
+                <Layers className="w-6 h-6 text-indigo-500" />
+                智能分镜列表
+                <span className="text-sm font-normal text-slate-400 ml-2 bg-slate-100 px-2 rounded-full">
+                  {frames.length} 组镜头
+                </span>
+              </h2>
+              
+              {frames.length > 0 && !isProcessing && (
+                <div className="flex gap-2">
+                  <button 
+                    onClick={generateFullVideoSummary}
+                    disabled={generatingSummary || !!aiSummary}
+                    className="flex items-center gap-2 px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 shadow-md transition-all text-sm font-medium disabled:opacity-50"
+                  >
+                    {generatingSummary ? <Loader2 className="animate-spin w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+                    {aiSummary ? '已生成综述' : '生成全片智能企划'}
+                  </button>
+                  <button 
+                    onClick={exportToHTML}
+                    className="flex items-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 shadow-md shadow-emerald-200 transition-all text-sm font-medium"
+                    title="导出 HTML 文件"
+                  >
+                    <FileText className="w-4 h-4" />
+                    导出 HTML 报表
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 智能企划展示区 */}
+            {aiSummary && (
+                <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-100 rounded-2xl p-6 mb-8 shadow-sm animate-in fade-in slide-in-from-top-4 duration-500">
+                    <h3 className="flex items-center gap-2 text-lg font-bold text-emerald-800 mb-4">
+                        <Sparkles className="w-5 h-5 text-emerald-600" />
+                        全片智能企划综述
+                    </h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        <div className="col-span-2">
+                            <div className="text-xs font-bold text-emerald-600 uppercase tracking-wide mb-1">推荐标题</div>
+                            <div className="flex gap-2 flex-wrap">
+                                {aiSummary.title_suggestions.map((title, i) => (
+                                    <span key={i} className="bg-white border border-emerald-200 text-emerald-800 px-3 py-1 rounded-full text-sm font-medium shadow-sm">
+                                        {title}
+                                    </span>
+                                ))}
+                            </div>
+                        </div>
+                        <div>
+                            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 uppercase tracking-wide mb-1">
+                                <Tag size={12} /> 类型定位
+                            </div>
+                            <p className="text-slate-700 text-sm">{aiSummary.genre}</p>
+                        </div>
+                        <div>
+                            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 uppercase tracking-wide mb-1">
+                                <Music size={12} /> 音乐建议 (BGM)
+                            </div>
+                            <p className="text-slate-700 text-sm">{aiSummary.bgm_mood}</p>
+                        </div>
+                        <div className="col-span-2">
+                            <div className="text-xs font-bold text-emerald-600 uppercase tracking-wide mb-1">一句话梗概 (Logline)</div>
+                            <p className="text-slate-800 text-sm font-medium italic bg-white/50 p-3 rounded-lg border border-emerald-100">
+                                “{aiSummary.logline}”
+                            </p>
+                        </div>
+                        <div className="col-span-2">
+                            <div className="text-xs font-bold text-emerald-600 uppercase tracking-wide mb-1">剧情/内容摘要</div>
+                            <p className="text-slate-700 text-sm leading-relaxed">
+                                {aiSummary.synopsis}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {frames.length === 0 && !isProcessing ? (
+              <div className="bg-white border-2 border-dashed border-slate-200 rounded-2xl h-[500px] flex flex-col items-center justify-center text-slate-400">
+                <ImageIcon className="w-16 h-16 text-slate-200 mb-4" />
+                <p>暂无数据，请上传视频并点击“开始专业分镜分析”</p>
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {frames.map((frame) => (
+                  <div key={frame.id} className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden flex flex-col md:flex-row">
+                    <div className="md:w-5/12 bg-slate-50 p-3 flex flex-col justify-center gap-2 border-r border-slate-100">
+                      <div className="relative aspect-video rounded-lg overflow-hidden border border-indigo-200 shadow-sm group">
+                        <img src={frame.images.main.dataUrl} className="w-full h-full object-cover" alt="Main" />
+                        <div className="absolute top-1 right-1 bg-indigo-600 text-white text-[10px] px-1.5 py-0.5 rounded shadow-sm">主画面</div>
+                      </div>
+                      
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="relative aspect-video rounded-md overflow-hidden opacity-80 border border-slate-200">
+                          <img src={frame.images.before.dataUrl} className="w-full h-full object-cover" alt="Before" />
+                          <span className="absolute bottom-1 left-1 bg-black/50 text-white text-[9px] px-1 rounded">首帧</span>
+                        </div>
+                        <div className="relative aspect-video rounded-md overflow-hidden opacity-80 border border-slate-200">
+                          <img src={frame.images.after.dataUrl} className="w-full h-full object-cover" alt="After" />
+                           <span className="absolute bottom-1 left-1 bg-black/50 text-white text-[9px] px-1 rounded">尾帧</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="md:w-7/12 p-5 flex flex-col gap-4">
+                      {/* 基础信息栏 */}
+                      <div className="flex justify-between items-center border-b border-slate-100 pb-2">
+                        <div className="flex gap-2 items-center">
+                          <span className="bg-slate-100 text-slate-600 px-2 py-1 rounded text-xs font-mono font-bold">
+                            #{frame.id + 1}
+                          </span>
+                          <span className="bg-slate-100 text-slate-600 px-2 py-1 rounded text-xs font-mono">
+                            {frame.time}
+                          </span>
+                        </div>
+                        <div className="flex gap-1">
+                            <span className="bg-indigo-50 text-indigo-700 px-2 py-1 rounded-md text-xs font-bold border border-indigo-100">
+                            {frame.analysis.shot_type}
+                            </span>
+                             <span className="bg-purple-50 text-purple-700 px-2 py-1 rounded-md text-xs font-bold border border-purple-100">
+                            {frame.analysis.angle}
+                            </span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-3 flex-1">
+                        <div>
+                          <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-1">主要动作</h4>
+                          <p className="text-slate-800 text-sm font-medium">{frame.analysis.action}</p>
+                        </div>
+                         <div className="grid grid-cols-2 gap-2">
+                             <div>
+                                <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-1">运镜</h4>
+                                <p className="text-slate-600 text-xs">{frame.analysis.movement}</p>
+                             </div>
+                             <div>
+                                <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-1">光影</h4>
+                                <p className="text-slate-600 text-xs">{frame.analysis.lighting}</p>
+                             </div>
+                         </div>
+                         <div>
+                          <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-1">画面描述</h4>
+                          <p className="text-slate-600 text-xs leading-relaxed bg-slate-50 p-2 rounded-lg">
+                            {frame.analysis.description}
+                          </p>
+                        </div>
+
+                        {/* 提示词显示区域 (更新) */}
+                        <div className="mt-2 space-y-2">
+                           <div className="grid grid-cols-2 gap-2">
+                               {/* 首帧提示词 */}
+                               <div className="group relative bg-sky-50 border border-sky-100 rounded-md p-2 hover:border-sky-300 transition-all">
+                                  <h4 className="flex items-center gap-1.5 text-[10px] font-bold text-sky-600 uppercase tracking-wide mb-1">
+                                    <Wand2 size={12} /> 首帧绘图词 (Start)
+                                  </h4>
+                                  <p className="text-[10px] text-sky-900 font-mono leading-tight truncate-multiline">
+                                    {frame.analysis.first_frame_prompt}
+                                  </p>
+                                  <button 
+                                    onClick={() => copyToClipboard(frame.analysis.first_frame_prompt)}
+                                    className="absolute top-1 right-1 p-1 text-sky-400 hover:text-sky-700 opacity-0 group-hover:opacity-100 transition-all"
+                                    title="复制"
+                                  >
+                                    <Copy size={12} />
+                                  </button>
+                               </div>
+                               
+                               {/* 尾帧提示词 */}
+                               <div className="group relative bg-sky-50 border border-sky-100 rounded-md p-2 hover:border-sky-300 transition-all">
+                                  <h4 className="flex items-center gap-1.5 text-[10px] font-bold text-sky-600 uppercase tracking-wide mb-1">
+                                    <ArrowRight size={12} /> 尾帧绘图词 (End)
+                                  </h4>
+                                  <p className="text-[10px] text-sky-900 font-mono leading-tight truncate-multiline">
+                                    {frame.analysis.last_frame_prompt}
+                                  </p>
+                                  <button 
+                                    onClick={() => copyToClipboard(frame.analysis.last_frame_prompt)}
+                                    className="absolute top-1 right-1 p-1 text-sky-400 hover:text-sky-700 opacity-0 group-hover:opacity-100 transition-all"
+                                    title="复制"
+                                  >
+                                    <Copy size={12} />
+                                  </button>
+                               </div>
+                           </div>
+
+                           <div className="group relative bg-violet-50 border border-violet-100 rounded-md p-2 hover:border-violet-300 transition-all">
+                              <h4 className="flex items-center gap-1.5 text-[10px] font-bold text-violet-600 uppercase tracking-wide mb-1">
+                                <Clapperboard size={12} /> AI 视频生成提示词 (Video Prompt)
+                              </h4>
+                              <p className="text-[10px] text-violet-900 font-mono leading-tight">{frame.analysis.video_prompt}</p>
+                              <button 
+                                onClick={() => copyToClipboard(frame.analysis.video_prompt)}
+                                className="absolute top-1 right-1 p-1 text-violet-400 hover:text-violet-700 opacity-0 group-hover:opacity-100 transition-all"
+                                title="复制"
+                              >
+                                <Copy size={12} />
+                              </button>
+                           </div>
+                        </div>
+
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
